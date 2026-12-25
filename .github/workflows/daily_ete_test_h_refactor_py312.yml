@@ -2,6 +2,7 @@ name: daily_ete_test_h_refactor_py312
 
 
 on:
+  push:
   workflow_dispatch:
     inputs:
       repo_org:
