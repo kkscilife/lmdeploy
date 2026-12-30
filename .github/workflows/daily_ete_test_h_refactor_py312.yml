@@ -46,9 +46,9 @@ on:
         default: '["quant", "tools", "pipeline", "restful"]'
       docker_image:
         required: false
-        description: 'Docker image for rjob submission'
+        description: 'Docker image path under CI_GPU_IMAGE_REGISTRY (repo:tag only, registry host from repo secret)'
         type: string
-        default: 'registry.h.pjlab.org.cn/ailab-puyu-puyu_gpu/lmdeploy-dev:main-03153c6-cu13.0'
+        default: 'ailab-puyu-puyu_gpu/lmdeploy-dev:main-03153c6-cu13.0'
       test_env:
         required: false
         description: 'Test environment config: h, h800, 3090, 5080, ascend'
@@ -71,9 +71,9 @@ on:
         default: true
       work_dir:
         required: false
-        description: 'Working directory for code repo (contains requirements/, autotest/, etc.)'
+        description: 'Code path on cluster/runner (requirements/, autotest/, …). Empty = GITHUB_WORKSPACE (checkout repo_ref on h-razor); or set a GPFS path e.g. .../work_dir/lmdeploy_refactor'
         type: string
-        default: '/mnt/shared-storage-user/llmrazor-share/qa-llm-cicd/cicd-autotest/work_dir/lmdeploy_refactor'
+        default: ''
       transformers_version:
         required: false
         description: 'Optional transformers version override (e.g. 4.57.6). Empty means use image default'
@@ -98,8 +98,11 @@ on:
 env:
   ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: true
   OUTPUT_FOLDER: cuda13.0_dist_${{ github.run_id }}
-  WORK_DIR: ${{ inputs.work_dir || '/mnt/shared-storage-user/llmrazor-share/qa-llm-cicd/cicd-autotest/work_dir/lmdeploy_refactor' }}
-  DOCKER_IMAGE: ${{ inputs.docker_image || 'registry.h.pjlab.org.cn/ailab-puyu-puyu_gpu/lmdeploy-dev:main-03153c6-cu13.0' }}
+  WORK_DIR: ${{ inputs.work_dir != '' && inputs.work_dir || github.workspace }}
+  DOCKER_IMAGE: ${{ format('{0}/{1}', secrets.CI_GPU_IMAGE_REGISTRY, inputs.docker_image || 'ailab-puyu-puyu_gpu/lmdeploy-dev:main-03153c6-cu13.0') }}
+  PIP_INDEX_URL: http://mirrors.i.${{ secrets.CI_GPU_BASE_DOMAIN }}/pypi/simple/
+  PIP_EXTRA_INDEX_URL: http://pypi.i.${{ secrets.CI_GPU_BASE_DOMAIN }}/brain/dev/+simple
+  PIP_TRUSTED_HOST: mirrors.i.${{ secrets.CI_GPU_BASE_DOMAIN }} pypi.i.${{ secrets.CI_GPU_BASE_DOMAIN }}
   TEST_ENV: ${{ inputs.test_env || 'h' }}
   GPU_PER_NODE: ${{ inputs.gpu_per_node || '8' }}
   INTERFACE_TP_NUMS: ${{ inputs.interface_tp_nums || '1,2,4,8' }}
@@ -166,9 +169,29 @@ jobs:
           name: my-artifact-${{ github.run_id }}-${{ matrix.pyver }}
 
 
-  download_pkgs:
+  prepare_env:
     needs: linux-build
-    if: ${{!cancelled() && inputs.use_whl && !inputs.offline_mode}}
+    if: ${{ always() && !cancelled() && (needs.linux-build.result == 'success' || needs.linux-build.result == 'skipped') }}
+    runs-on: [self-hosted, h-razor]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository (default work_dir)
+        if: ${{ inputs.work_dir == '' }}
+        uses: actions/checkout@v3
+        with:
+          repository: ${{ github.event.inputs.repo_org || 'InternLM/lmdeploy' }}
+          ref: ${{ github.event.inputs.repo_ref || 'main' }}
+      - name: Mark as start
+        run: |
+          mkdir -p ${{env.REPORT_DIR}}
+          mkdir -p ${{env.ALLURE_REPORT_DIR}}
+          echo "starttime=$(date +%s)" > ${{env.REPORT_DIR}}/status.txt
+
+  download_pkgs:
+    needs:
+      - linux-build
+      - prepare_env
+    if: ${{!cancelled() && needs.prepare_env.result == 'success' && inputs.use_whl && !inputs.offline_mode}}
     runs-on: [self-hosted, h-razor]
     timeout-minutes: 50
     steps:
@@ -177,24 +200,13 @@ jobs:
         with:
           name: my-artifact-${{ github.run_id }}-py312
       - name: Copy Artifacts to WORK_DIR
-        run: rm ${{env.WORK_DIR}}/lmdeploy-*.whl -f && cp lmdeploy-*.whl ${{env.WORK_DIR}}
-
-  prepare_env:
-    if: ${{!cancelled()}}
-    needs: download_pkgs
-    runs-on: [self-hosted, h-razor]
-    timeout-minutes: 10
-    steps:
-      - name: Mark as start
-        run: |
-          mkdir -p ${{env.REPORT_DIR}}
-          mkdir -p ${{env.ALLURE_REPORT_DIR}}
-          echo "starttime=$(date +%s)" > ${{env.REPORT_DIR}}/status.txt
-
+        run: rm -f "${{ env.WORK_DIR }}"/lmdeploy-*.whl && cp lmdeploy-*.whl "${{ env.WORK_DIR }}/"
 
   test_quantization:
-    needs: prepare_env
-    if: ${{!cancelled() && (github.event_name == 'schedule' || contains(fromJSON(github.event.inputs.regression_func), 'quant'))}}
+    needs:
+      - prepare_env
+      - download_pkgs
+    if: ${{ always() && !cancelled() && needs.prepare_env.result == 'success' && (needs.download_pkgs.result == 'success' || needs.download_pkgs.result == 'skipped') && (github.event_name == 'schedule' || contains(fromJSON(github.event.inputs.regression_func), 'quant')) }}
     runs-on: [self-hosted, h-razor]
     timeout-minutes: 30
     steps:
@@ -249,9 +261,9 @@ jobs:
             -e HF_HUB_OFFLINE=1 \
             -e TEST_ENV=${TEST_ENV} \
             -e RUN_ID=${RUN_ID} \
-            -e PIP_INDEX_URL=\"http://mirrors.i.h.pjlab.org.cn/pypi/simple/\" \
-            -e PIP_EXTRA_INDEX_URL=\"http://pypi.i.h.pjlab.org.cn/brain/dev/+simple\" \
-            -e PIP_TRUSTED_HOST=\"mirrors.i.h.pjlab.org.cn pypi.i.h.pjlab.org.cn\""
+            -e PIP_INDEX_URL=\"${PIP_INDEX_URL}\" \
+            -e PIP_EXTRA_INDEX_URL=\"${PIP_EXTRA_INDEX_URL}\" \
+            -e PIP_TRUSTED_HOST=\"${PIP_TRUSTED_HOST}\""
 
           COMMON_MOUNTS="--mount=gpfs://gpfs1/llmrazor-share:/mnt/shared-storage-user/llmrazor-share \
             --mount=gpfs://gpfs1/large-model-center-share-weights:/mnt/shared-storage-user/large-model-center-share-weights \
@@ -458,9 +470,9 @@ jobs:
             -e HF_HUB_OFFLINE=1 \
             -e TEST_ENV=${TEST_ENV} \
             -e RUN_ID=${RUN_ID} \
-            -e PIP_INDEX_URL=\"http://mirrors.i.h.pjlab.org.cn/pypi/simple/\" \
-            -e PIP_EXTRA_INDEX_URL=\"http://pypi.i.h.pjlab.org.cn/brain/dev/+simple\" \
-            -e PIP_TRUSTED_HOST=\"mirrors.i.h.pjlab.org.cn pypi.i.h.pjlab.org.cn\""
+            -e PIP_INDEX_URL=\"${PIP_INDEX_URL}\" \
+            -e PIP_EXTRA_INDEX_URL=\"${PIP_EXTRA_INDEX_URL}\" \
+            -e PIP_TRUSTED_HOST=\"${PIP_TRUSTED_HOST}\""
 
           COMMON_MOUNTS="--mount=gpfs://gpfs1/llmrazor-share:/mnt/shared-storage-user/llmrazor-share \
             --mount=gpfs://gpfs1/large-model-center-share-weights:/mnt/shared-storage-user/large-model-center-share-weights \
@@ -656,9 +668,9 @@ jobs:
             -e HF_HUB_OFFLINE=1 \
             -e TEST_ENV=${TEST_ENV} \
             -e RUN_ID=${RUN_ID} \
-            -e PIP_INDEX_URL=\"http://mirrors.i.h.pjlab.org.cn/pypi/simple/\" \
-            -e PIP_EXTRA_INDEX_URL=\"http://pypi.i.h.pjlab.org.cn/brain/dev/+simple\" \
-            -e PIP_TRUSTED_HOST=\"mirrors.i.h.pjlab.org.cn pypi.i.h.pjlab.org.cn\""
+            -e PIP_INDEX_URL=\"${PIP_INDEX_URL}\" \
+            -e PIP_EXTRA_INDEX_URL=\"${PIP_EXTRA_INDEX_URL}\" \
+            -e PIP_TRUSTED_HOST=\"${PIP_TRUSTED_HOST}\""
 
           COMMON_MOUNTS="--mount=gpfs://gpfs1/llmrazor-share:/mnt/shared-storage-user/llmrazor-share \
             --mount=gpfs://gpfs1/large-model-center-share-weights:/mnt/shared-storage-user/large-model-center-share-weights \
@@ -885,9 +897,9 @@ jobs:
             -e HF_HUB_OFFLINE=1 \
             -e TEST_ENV=${TEST_ENV} \
             -e RUN_ID=${RUN_ID} \
-            -e PIP_INDEX_URL=\"http://mirrors.i.h.pjlab.org.cn/pypi/simple/\" \
-            -e PIP_EXTRA_INDEX_URL=\"http://pypi.i.h.pjlab.org.cn/brain/dev/+simple\" \
-            -e PIP_TRUSTED_HOST=\"mirrors.i.h.pjlab.org.cn pypi.i.h.pjlab.org.cn\""
+            -e PIP_INDEX_URL=\"${PIP_INDEX_URL}\" \
+            -e PIP_EXTRA_INDEX_URL=\"${PIP_EXTRA_INDEX_URL}\" \
+            -e PIP_TRUSTED_HOST=\"${PIP_TRUSTED_HOST}\""
 
           COMMON_MOUNTS="--mount=gpfs://gpfs1/llmrazor-share:/mnt/shared-storage-user/llmrazor-share \
             --mount=gpfs://gpfs1/large-model-center-share-weights:/mnt/shared-storage-user/large-model-center-share-weights \
